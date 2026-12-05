@@ -1,0 +1,59 @@
+/* NihonSub design tokens — minimal pastel Japanese SaaS */
+:root {
+  color-scheme: light;
+
+  --ns-primary: #7138C8;
+  --ns-primary-hover: #602CB5;
+  --ns-primary-soft: #F0E8FF;
+  --ns-secondary: #EBA1C5;
+  --ns-secondary-soft: #FCEAF3;
+  --ns-tertiary: #F0E8FF;
+
+  --ns-page: #FCFAFF;
+  --ns-surface: #FFFFFF;
+  --ns-surface-muted: #F8F4FF;
+
+  --ns-text: #211D32;
+  --ns-text-muted: #6B6A86;
+
+  --ns-border: #E6DAFF;
+  --ns-upload-border: #C9B5FF;
+
+  --ns-success: #2F9B70;
+  --ns-success-soft: #EAF8F2;
+  --ns-danger: #D94C70;
+  --ns-danger-soft: #FDF0F4;
+
+  --ns-font: "Inter", "Noto Sans JP", "Noto Sans Devanagari", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --ns-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --ns-radius-card: 24px;
+  --ns-radius-upload: 16px;
+  --ns-radius-control: 12px;
+  --ns-radius-pill: 999px;
+
+  --ns-shadow-card: 0 18px 50px rgba(92, 52, 145, 0.08);
+  --ns-shadow-button: 0 10px 24px rgba(113, 56, 200, 0.22);
+  --ns-shadow-dropdown: 0 14px 34px rgba(33, 29, 50, 0.10);
+  --ns-focus-ring: 0 0 0 3px rgba(113, 56, 200, 0.18);
+
+  --ns-page-max: 1280px;
+  --ns-page-gutter: 48px;
+  --ns-section-gap: 32px;
+  --ns-card-padding: 40px;
+}
+
+@media (max-width: 900px) {
+  :root {
+    --ns-page-gutter: 24px;
+    --ns-card-padding: 24px;
+    --ns-section-gap: 24px;
+  }
+}
+
+@media (max-width: 600px) {
+  :root {
+    --ns-page-gutter: 16px;
+    --ns-card-padding: 18px;
+  }
+}

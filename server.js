@@ -10,10 +10,21 @@ import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 
 import {
+  extractOriginalAudio,
+  prepareTranscriptionAudio,
+  getAudioMetadata,
+  splitAudioAtSilence
+} from './audioExtractor.js';
+import {
   transcribeAudio,
   transcribeAudioChunks,
   translateAudioDirect,
   translateAudioChunksDirect,
+  transcribeAudioWithFallback,
+  transcribeAudioChunksWithFallback,
+  translateAudioDirectWithFallback,
+  translateAudioChunksDirectWithFallback,
+  normalizeTranscriptionProviders,
   alignDualChannelSegments,
   testTranscriptionApiConnection
 } from './transcriber.js';
@@ -61,39 +72,57 @@ const upload = multer({
 
 app.use(cors());
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'dist')));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // In-memory configuration store initialized from environment
 let serverConfig = {
-  translationMode: 'fallback', // 'fallback' | 'ensemble'
   transcription: {
     baseUrl: process.env.TRANSCRIPTION_BASE_URL || 'https://api.groq.com/openai/v1',
     model: process.env.TRANSCRIPTION_MODEL || 'whisper-large-v3',
     apiKey: process.env.TRANSCRIPTION_API_KEY || process.env.GROQ_API_KEY || ''
   },
+  transcriptionProviders: [
+    {
+      id: 'stt_primary',
+      name: 'Groq Whisper Large-v3',
+      baseUrl: process.env.TRANSCRIPTION_BASE_URL || 'https://api.groq.com/openai/v1',
+      model: process.env.TRANSCRIPTION_MODEL || 'whisper-large-v3',
+      apiKey: process.env.TRANSCRIPTION_API_KEY || process.env.GROQ_API_KEY || '',
+      enabled: true
+    }
+  ],
   translationProviders: [
     {
       id: 'prov_groq',
       name: 'Groq LPU (Qwen 3.8)',
       baseUrl: 'https://api.groq.com/openai/v1',
       model: process.env.TRANSLATION_MODEL || 'qwen/qwen3.8-27b',
-      apiKey: process.env.GROQ_API_KEY || ''
+      apiKey: process.env.GROQ_API_KEY || '',
+      enabled: true
     },
     ...(process.env.CUSTOM_TRANSLATION_API_KEY ? [{
       id: 'prov_toptools',
       name: 'top-tools-ai.com',
       baseUrl: process.env.CUSTOM_TRANSLATION_ENDPOINT || 'https://top-tools-ai.com/api/v1',
       model: process.env.CUSTOM_TRANSLATION_MODEL || 'Top-Tools-Ai',
-      apiKey: process.env.CUSTOM_TRANSLATION_API_KEY
+      apiKey: process.env.CUSTOM_TRANSLATION_API_KEY,
+      enabled: true
     }] : []),
     ...(process.env.OPENROUTER_API_KEY ? [{
       id: 'prov_openrouter',
       name: 'OpenRouter (DeepSeek)',
       baseUrl: 'https://openrouter.ai/api/v1',
       model: 'deepseek/deepseek-chat',
-      apiKey: process.env.OPENROUTER_API_KEY
+      apiKey: process.env.OPENROUTER_API_KEY,
+      enabled: true
     }] : [])
   ]
+};
+
+const maskApiKey = (k) => {
+  if (!k) return '';
+  return k.length > 8 ? `${k.substring(0, 6)}...${k.substring(k.length - 4)}` : '••••••••';
 };
 
 /**
@@ -101,32 +130,39 @@ let serverConfig = {
  */
 app.get('/api/config', (req, res) => {
   const tKey = serverConfig.transcription.apiKey || process.env.GROQ_API_KEY || '';
-  const maskedTKey = tKey.length > 8
-    ? `${tKey.substring(0, 6)}...${tKey.substring(tKey.length - 4)}`
-    : (tKey ? '••••••••' : '');
+  const maskedTKey = maskApiKey(tKey);
+
+  const safeSttProviders = serverConfig.transcriptionProviders.map(p => ({
+    id: p.id,
+    name: p.name,
+    baseUrl: p.baseUrl,
+    model: p.model,
+    enabled: p.enabled !== false,
+    hasKey: Boolean(p.apiKey && p.apiKey.trim().length > 3),
+    maskedKey: maskApiKey(p.apiKey)
+  }));
 
   const safeProviders = serverConfig.translationProviders.map(p => ({
     id: p.id,
     name: p.name,
     baseUrl: p.baseUrl,
     model: p.model,
+    enabled: p.enabled !== false,
     hasKey: Boolean(p.apiKey && p.apiKey.trim().length > 3),
-    maskedKey: (p.apiKey && p.apiKey.length > 8)
-      ? `${p.apiKey.substring(0, 6)}...${p.apiKey.substring(p.apiKey.length - 4)}`
-      : (p.apiKey ? '••••••••' : '')
+    maskedKey: maskApiKey(p.apiKey)
   }));
 
   const groqKey = process.env.GROQ_API_KEY || '';
   const isGroqConfigured = groqKey.length > 10 || Boolean(tKey);
 
   res.json({
-    translationMode: serverConfig.translationMode || 'fallback',
     transcription: {
       baseUrl: serverConfig.transcription.baseUrl,
       model: serverConfig.transcription.model,
       configured: isGroqConfigured,
       maskedKey: maskedTKey
     },
+    transcriptionProviders: safeSttProviders,
     translationProviders: safeProviders,
     groqConfigured: isGroqConfigured,
     openRouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
@@ -143,8 +179,8 @@ app.get('/api/config', (req, res) => {
  */
 app.post('/api/config', (req, res) => {
   const {
-    translationMode,
     transcription,
+    transcriptionProviders,
     translationProviders,
     groqApiKey,
     openRouterApiKey,
@@ -153,13 +189,32 @@ app.post('/api/config', (req, res) => {
     customModel
   } = req.body;
 
-  // 1. Update translation mode
-  if (translationMode && (translationMode === 'fallback' || translationMode === 'ensemble')) {
-    serverConfig.translationMode = translationMode;
-  }
-
-  // 2. Update transcription config
-  if (transcription) {
+  // 1. Update transcriptionProviders array
+  if (Array.isArray(transcriptionProviders) && transcriptionProviders.length > 0) {
+    const updatedStt = [];
+    transcriptionProviders.forEach((incoming, idx) => {
+      const existing = serverConfig.transcriptionProviders.find(p => p.id === incoming.id) || {};
+      let finalKey = (incoming.apiKey && incoming.apiKey.trim()) || '';
+      if (!finalKey || finalKey.includes('...') || finalKey === '••••••••') {
+        finalKey = existing.apiKey || '';
+      }
+      updatedStt.push({
+        id: incoming.id || `stt_${idx + 1}`,
+        name: incoming.name || `Speech Provider #${idx + 1}`,
+        baseUrl: (incoming.baseUrl && incoming.baseUrl.trim()) || 'https://api.groq.com/openai/v1',
+        model: (incoming.model && incoming.model.trim()) || 'whisper-large-v3',
+        apiKey: finalKey,
+        enabled: incoming.enabled !== false
+      });
+    });
+    serverConfig.transcriptionProviders = updatedStt;
+    const primaryStt = updatedStt.find(p => p.enabled !== false) || updatedStt[0];
+    if (primaryStt) {
+      serverConfig.transcription.baseUrl = primaryStt.baseUrl;
+      serverConfig.transcription.model = primaryStt.model;
+      if (primaryStt.apiKey) serverConfig.transcription.apiKey = primaryStt.apiKey;
+    }
+  } else if (transcription) {
     if (transcription.baseUrl && transcription.baseUrl.trim()) {
       serverConfig.transcription.baseUrl = transcription.baseUrl.trim();
       process.env.TRANSCRIPTION_BASE_URL = serverConfig.transcription.baseUrl;
@@ -168,14 +223,20 @@ app.post('/api/config', (req, res) => {
       serverConfig.transcription.model = transcription.model.trim();
       process.env.TRANSCRIPTION_MODEL = serverConfig.transcription.model;
     }
-    if (transcription.apiKey && transcription.apiKey.trim() && !transcription.apiKey.includes('...')) {
+    if (transcription.apiKey && transcription.apiKey.trim() && !transcription.apiKey.includes('...') && transcription.apiKey !== '••••••••') {
       serverConfig.transcription.apiKey = transcription.apiKey.trim();
       process.env.TRANSCRIPTION_API_KEY = serverConfig.transcription.apiKey;
       process.env.GROQ_API_KEY = serverConfig.transcription.apiKey;
     }
+    if (serverConfig.transcriptionProviders[0]) {
+      serverConfig.transcriptionProviders[0] = {
+        ...serverConfig.transcriptionProviders[0],
+        ...serverConfig.transcription
+      };
+    }
   }
 
-  // 3. Update translation providers array
+  // 2. Update translation providers array
   if (Array.isArray(translationProviders) && translationProviders.length > 0) {
     const updated = [];
     translationProviders.forEach((incoming, idx) => {
@@ -191,13 +252,14 @@ app.post('/api/config', (req, res) => {
         name: incoming.name || `Provider #${idx + 1}`,
         baseUrl: (incoming.baseUrl && incoming.baseUrl.trim()) || 'https://api.groq.com/openai/v1',
         model: (incoming.model && incoming.model.trim()) || 'qwen/qwen3.8-27b',
-        apiKey: finalKey
+        apiKey: finalKey,
+        enabled: incoming.enabled !== false
       });
     });
     serverConfig.translationProviders = updated;
   }
 
-  // 4. Backward compatibility updates
+  // 3. Backward compatibility updates
   if (groqApiKey && groqApiKey.trim().length > 10 && !groqApiKey.includes('...')) {
     process.env.GROQ_API_KEY = groqApiKey.trim();
     serverConfig.transcription.apiKey = groqApiKey.trim();
@@ -222,20 +284,27 @@ app.post('/api/config', (req, res) => {
  * POST /api/test-transcription-api: Test connection to speech-to-text / Whisper API
  */
 app.post('/api/test-transcription-api', async (req, res) => {
-  const { baseUrl, model, apiKey } = req.body;
+  const { baseUrl, model, apiKey, providerId } = req.body;
   let effectiveKey = (apiKey && apiKey.trim()) || '';
-  if (!effectiveKey || effectiveKey.includes('...')) {
-    effectiveKey = serverConfig.transcription.apiKey || process.env.GROQ_API_KEY || '';
+  if (!effectiveKey || effectiveKey.includes('...') || effectiveKey === '••••••••') {
+    if (providerId) {
+      const match = serverConfig.transcriptionProviders.find(p => p.id === providerId);
+      if (match) effectiveKey = match.apiKey;
+    }
+    if (!effectiveKey) {
+      effectiveKey = serverConfig.transcription.apiKey || process.env.GROQ_API_KEY || '';
+    }
   }
   const effectiveBase = baseUrl || serverConfig.transcription.baseUrl || 'https://api.groq.com/openai/v1';
   const effectiveModel = model || serverConfig.transcription.model || 'whisper-large-v3';
+  const isLocal = /localhost|127\.0\.0\.1/i.test(effectiveBase);
 
-  if (!effectiveKey) {
+  if (!effectiveKey && !isLocal) {
     return res.status(400).json({ error: 'Please provide an API key to test transcription.' });
   }
 
   try {
-    const result = await testTranscriptionApiConnection(effectiveBase, effectiveModel, effectiveKey);
+    const result = await testTranscriptionApiConnection(effectiveBase, effectiveModel, effectiveKey || 'local');
     return res.json(result);
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Transcription test failed.' });
@@ -274,7 +343,7 @@ app.post('/api/test-custom-api', async (req, res) => {
 });
 
 /**
- * POST /api/retranslate: Fast re-translation of existing subtitles using multi-provider fallback or ensemble
+ * POST /api/retranslate: Fast re-translation of existing subtitles using multi-provider fallback
  */
 app.post('/api/retranslate', async (req, res) => {
   const {
@@ -284,8 +353,7 @@ app.post('/api/retranslate', async (req, res) => {
     translationProviders,
     customEndpoint,
     customModel,
-    customApiKey,
-    translationMode
+    customApiKey
   } = req.body;
 
   if (!jobId) {
@@ -306,13 +374,16 @@ app.post('/api/retranslate', async (req, res) => {
 
     let activeProviders = [];
     if (Array.isArray(translationProviders) && translationProviders.length > 0) {
-      activeProviders = translationProviders.map(incoming => {
-        const existing = serverConfig.translationProviders.find(p => p.id === incoming.id) || {};
-        const key = (incoming.apiKey && incoming.apiKey.trim() && !incoming.apiKey.includes('...'))
-          ? incoming.apiKey.trim()
-          : existing.apiKey;
-        return { ...incoming, apiKey: key };
-      }).filter(p => p.apiKey && p.apiKey.trim());
+      activeProviders = translationProviders
+        .filter(incoming => incoming && incoming.enabled !== false)
+        .map(incoming => {
+          const existing = serverConfig.translationProviders.find(p => p.id === incoming.id) || {};
+          const key = (incoming.apiKey && incoming.apiKey.trim() && !incoming.apiKey.includes('...') && incoming.apiKey !== '••••••••')
+            ? incoming.apiKey.trim()
+            : existing.apiKey;
+          return { ...incoming, apiKey: key };
+        })
+        .filter(p => (p.apiKey && p.apiKey.trim()) || (p.baseUrl && /localhost|127\.0\.0\.1/i.test(p.baseUrl)));
     }
 
     if (!activeProviders || activeProviders.length === 0) {
@@ -325,8 +396,11 @@ app.post('/api/retranslate', async (req, res) => {
       );
     }
 
+    if (!activeProviders || activeProviders.length === 0) {
+      return res.status(400).json({ error: 'No enabled translation providers configured. Enable one or add an API key in Settings.' });
+    }
+
     const chosenLang = targetLang || 'en';
-    const effectiveMode = translationMode || serverConfig.translationMode || 'fallback';
     const resultSubtitles = {};
 
     // Pass 1: Global Context Dossier for re-translation
@@ -346,8 +420,7 @@ app.post('/api/retranslate', async (req, res) => {
         null,
         'devanagari',
         null,
-        globalDossier,
-        effectiveMode
+        globalDossier
       );
       const enSubs = await saveSubtitles(SUBTITLES_DIR, jobId, 'en', enSegments);
       resultSubtitles.en = {
@@ -378,8 +451,7 @@ app.post('/api/retranslate', async (req, res) => {
         null,
         script,
         null,
-        globalDossier,
-        effectiveMode
+        globalDossier
       );
       const hiSubs = await saveSubtitles(SUBTITLES_DIR, jobId, 'hi', hiSegments);
       resultSubtitles.hi = {
@@ -670,36 +742,62 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
     return res.end();
   }
 
-  // Parse Transcription Configuration (Speech-to-Text)
-  let transcriptionConfig = null;
-  if (req.body.transcriptionConfig) {
+  // Parse Speech-to-Text Providers (Fallback Chain)
+  let activeSttProviders = [];
+  if (req.body.transcriptionProviders) {
+    try {
+      const incomingStt = typeof req.body.transcriptionProviders === 'string'
+        ? JSON.parse(req.body.transcriptionProviders)
+        : req.body.transcriptionProviders;
+      if (Array.isArray(incomingStt) && incomingStt.length > 0) {
+        activeSttProviders = incomingStt
+          .filter(prov => prov && prov.enabled !== false)
+          .map(prov => {
+            const existing = serverConfig.transcriptionProviders.find(p => p.id === prov.id) || {};
+            const key = (prov.apiKey && prov.apiKey.trim() && !prov.apiKey.includes('...') && prov.apiKey !== '••••••••')
+              ? prov.apiKey.trim()
+              : existing.apiKey;
+            return { ...prov, apiKey: key };
+          })
+          .filter(p => (p.apiKey && p.apiKey.trim()) || (p.baseUrl && /localhost|127\.0\.0\.1/i.test(p.baseUrl)));
+      }
+    } catch (e) {}
+  }
+
+  if (activeSttProviders.length === 0 && req.body.transcriptionConfig) {
+    let transcriptionConfig = null;
     try {
       transcriptionConfig = typeof req.body.transcriptionConfig === 'string'
         ? JSON.parse(req.body.transcriptionConfig)
         : req.body.transcriptionConfig;
     } catch (e) {}
+    if (transcriptionConfig) {
+      const tBase = (transcriptionConfig.baseUrl && transcriptionConfig.baseUrl.trim()) || serverConfig.transcription.baseUrl || 'https://api.groq.com/openai/v1';
+      const tModel = (transcriptionConfig.model && transcriptionConfig.model.trim()) || serverConfig.transcription.model || 'whisper-large-v3';
+      const tKey = (transcriptionConfig.apiKey && transcriptionConfig.apiKey.trim() && !transcriptionConfig.apiKey.includes('...') && transcriptionConfig.apiKey !== '••••••••')
+        ? transcriptionConfig.apiKey.trim()
+        : (serverConfig.transcription.apiKey || process.env.GROQ_API_KEY || '');
+      if (tKey || /localhost|127\.0\.0\.1/i.test(tBase)) {
+        activeSttProviders = [{ id: 'stt_primary', name: 'Speech-to-Text', baseUrl: tBase, model: tModel, apiKey: tKey || 'local', enabled: true }];
+      }
+    }
   }
 
-  const transcriptionBaseUrl = (transcriptionConfig?.baseUrl && transcriptionConfig.baseUrl.trim())
-    || serverConfig.transcription.baseUrl
-    || 'https://api.groq.com/openai/v1';
-  const transcriptionModel = (transcriptionConfig?.model && transcriptionConfig.model.trim())
-    || serverConfig.transcription.model
-    || 'whisper-large-v3';
-  let transcriptionApiKey = (transcriptionConfig?.apiKey && transcriptionConfig.apiKey.trim() && !transcriptionConfig.apiKey.includes('...'))
-    ? transcriptionConfig.apiKey.trim()
-    : (serverConfig.transcription.apiKey || process.env.GROQ_API_KEY || '');
+  if (activeSttProviders.length === 0) {
+    activeSttProviders = normalizeTranscriptionProviders(serverConfig.transcriptionProviders);
+  }
 
-  if (!transcriptionApiKey) {
+  if (activeSttProviders.length === 0) {
     sendEvent({
       type: 'error',
-      error: 'Transcription API key is missing. Please configure it in the Settings panel.'
+      error: 'No enabled Speech-to-Text provider configured. Enable one or add an API key in Settings.'
     });
     return res.end();
   }
 
+  const transcriptionModel = activeSttProviders[0]?.model || 'whisper-large-v3';
   const transcriptionOptions = {
-    baseUrl: transcriptionBaseUrl,
+    baseUrl: activeSttProviders[0]?.baseUrl,
     model: transcriptionModel
   };
 
@@ -711,13 +809,16 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
         ? JSON.parse(req.body.translationProviders)
         : req.body.translationProviders;
       if (Array.isArray(incoming) && incoming.length > 0) {
-        activeProviders = incoming.map(prov => {
-          const existing = serverConfig.translationProviders.find(p => p.id === prov.id) || {};
-          const key = (prov.apiKey && prov.apiKey.trim() && !prov.apiKey.includes('...'))
-            ? prov.apiKey.trim()
-            : existing.apiKey;
-          return { ...prov, apiKey: key };
-        }).filter(p => p.apiKey && p.apiKey.trim());
+        activeProviders = incoming
+          .filter(prov => prov && prov.enabled !== false)
+          .map(prov => {
+            const existing = serverConfig.translationProviders.find(p => p.id === prov.id) || {};
+            const key = (prov.apiKey && prov.apiKey.trim() && !prov.apiKey.includes('...') && prov.apiKey !== '••••••••')
+              ? prov.apiKey.trim()
+              : existing.apiKey;
+            return { ...prov, apiKey: key };
+          })
+          .filter(p => (p.apiKey && p.apiKey.trim()) || (p.baseUrl && /localhost|127\.0\.0\.1/i.test(p.baseUrl)));
       }
     } catch (e) {}
   }
@@ -732,8 +833,15 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
     );
   }
 
+  if (!activeProviders || activeProviders.length === 0) {
+    sendEvent({
+      type: 'error',
+      error: 'No enabled Translation provider configured. Enable one or add an API key in Settings.'
+    });
+    return res.end();
+  }
+
   const targetLang = req.body.targetLang || 'en'; // 'en', 'hi', or 'both'
-  const translationMode = req.body.translationMode || serverConfig.translationMode || 'fallback';
   const videoPath = req.file.path;
   const videoFileName = req.file.filename;
   const jobId = path.parse(videoFileName).name;
@@ -789,15 +897,17 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
       });
 
       const [chunkResult, audioChunkResult] = await Promise.all([
-        transcribeAudioChunks(chunks, transcriptionApiKey, (curr, tot) => {
+        transcribeAudioChunksWithFallback(chunks, activeSttProviders, (curr, tot) => {
           sendEvent({
             type: 'progress',
             step: 'transcribe',
             percent: 50 + Math.round((curr / tot) * 10),
             message: `Dual-Channel: Processing chunk ${curr} of ${tot}...`
           });
-        }, transcriptionOptions),
-        translateAudioChunksDirect(chunks, transcriptionApiKey, null, transcriptionOptions).catch(e => {
+        }, transcriptionOptions, (failMsg) => {
+          sendEvent({ type: 'progress', step: 'transcribe', percent: 52, message: failMsg });
+        }),
+        translateAudioChunksDirectWithFallback(chunks, activeSttProviders, null, transcriptionOptions).catch(e => {
           console.warn('[Audio Direct Chunk Translation Non-fatal]:', e.message);
           return { segments: [], fullText: '' };
         })
@@ -807,8 +917,10 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
       duration = chunkResult.duration;
     } else {
       const [transcription, audioTranslationResult] = await Promise.all([
-        transcribeAudio(audioPath, transcriptionApiKey, transcriptionOptions),
-        translateAudioDirect(audioPath, transcriptionApiKey, transcriptionOptions).catch(e => {
+        transcribeAudioWithFallback(audioPath, activeSttProviders, transcriptionOptions, (failMsg) => {
+          sendEvent({ type: 'progress', step: 'transcribe', percent: 45, message: failMsg });
+        }),
+        translateAudioDirectWithFallback(audioPath, activeSttProviders, transcriptionOptions).catch(e => {
           console.warn('[Audio Direct Translation Non-fatal]:', e.message);
           return { segments: [], fullText: '' };
         })
@@ -848,10 +960,6 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
     const primaryProvName = activeProviders[0]?.name || 'Primary AI';
     const fallbackCount = Math.max(0, activeProviders.length - 1);
     const chainDesc = fallbackCount > 0 ? `${primaryProvName} (+${fallbackCount} fallback)` : primaryProvName;
-    const isEnsemble = translationMode === 'ensemble' && activeProviders.length > 1;
-    const modeDesc = isEnsemble
-      ? `🏆 Ensemble Consensus Matrix (${activeProviders.length} models in parallel)`
-      : chainDesc;
 
     sendEvent({
       type: 'progress',
@@ -870,7 +978,7 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
         type: 'progress',
         step: 'translate',
         percent: 64,
-        message: '✅ Global Context Dossier created! Starting multi-model contextual translation...'
+        message: '✅ Global Context Dossier created! Starting contextual translation...'
       });
     }
 
@@ -878,7 +986,7 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
       type: 'progress',
       step: 'translate',
       percent: 65,
-      message: `Beginning contextual translation to ${targetLang.toUpperCase()} via ${modeDesc}...`
+      message: `Beginning contextual translation to ${targetLang.toUpperCase()} via ${chainDesc}...`
     });
 
     // English Translation
@@ -887,7 +995,7 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
         type: 'progress',
         step: 'translate',
         percent: 65,
-        message: `Translating to English (${isEnsemble ? 'Ensemble consensus voting' : 'preserving vocal markers'})...`
+        message: 'Translating to English (preserving sighs, moans, grunts, fillers)...'
       });
 
       const enSegments = await translateSegments(
@@ -907,8 +1015,7 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
         null,
         'devanagari',
         null,
-        globalDossier,
-        translationMode
+        globalDossier
       );
 
       const enSubs = await saveSubtitles(SUBTITLES_DIR, jobId, 'en', enSegments);
@@ -959,8 +1066,7 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
         null,
         hindiScript,
         null,
-        globalDossier,
-        translationMode
+        globalDossier
       );
 
       const hiSubs = await saveSubtitles(SUBTITLES_DIR, jobId, 'hi', hiSegments);
@@ -1001,7 +1107,6 @@ app.post('/api/process', upload.single('video'), async (req, res) => {
         videoFileName,
         videoStreamUrl: `/api/stream/${jobId}`,
         targetLang,
-        translationMode,
         segmentsCount: jaSegments.length,
         durationMinutes: durationMin,
         subtitles: resultSubtitles
@@ -1081,6 +1186,164 @@ app.get('/api/stream/:jobId', (req, res) => {
     res.writeHead(200, head);
     fs.createReadStream(videoPath).pipe(res);
   }
+});
+
+const VALID_JOB_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const TRACK_LANGS = ['bi_en', 'bi_hi', 'en', 'hi', 'ja'];
+
+/**
+ * GET /api/projects: Lists saved jobs with uploaded media and generated subtitles
+ */
+app.get('/api/projects', (req, res) => {
+  try {
+    const uploadFiles = fs.existsSync(UPLOADS_DIR) ? fs.readdirSync(UPLOADS_DIR) : [];
+    const subtitleFiles = fs.existsSync(SUBTITLES_DIR) ? fs.readdirSync(SUBTITLES_DIR) : [];
+
+    const jobsMap = new Map();
+
+    uploadFiles.forEach(file => {
+      if (file.startsWith('.')) return;
+      const jobId = path.parse(file).name;
+      if (!VALID_JOB_ID_REGEX.test(jobId)) return;
+      const fullPath = path.join(UPLOADS_DIR, file);
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) return;
+      jobsMap.set(jobId, {
+        jobId,
+        videoFileName: file,
+        hasVideo: true,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+        mtimeMs: stat.mtimeMs,
+        languages: []
+      });
+    });
+
+    subtitleFiles.forEach(file => {
+      if (!file.endsWith('.vtt')) return;
+      const base = file.slice(0, -4);
+      const matchedLang = TRACK_LANGS.find(lang => base.endsWith(`_${lang}`));
+      if (!matchedLang) return;
+      const jobId = base.slice(0, -(matchedLang.length + 1));
+      if (!VALID_JOB_ID_REGEX.test(jobId)) return;
+      const stat = fs.statSync(path.join(SUBTITLES_DIR, file));
+      if (!jobsMap.has(jobId)) {
+        jobsMap.set(jobId, {
+          jobId,
+          videoFileName: null,
+          hasVideo: false,
+          sizeBytes: 0,
+          createdAt: stat.mtime.toISOString(),
+          mtimeMs: stat.mtimeMs,
+          languages: []
+        });
+      }
+      const entry = jobsMap.get(jobId);
+      if (!entry.languages.includes(matchedLang)) {
+        entry.languages.push(matchedLang);
+      }
+      if (stat.mtimeMs > entry.mtimeMs) {
+        entry.mtimeMs = stat.mtimeMs;
+        entry.createdAt = stat.mtime.toISOString();
+      }
+    });
+
+    const projects = Array.from(jobsMap.values())
+      .filter(p => p.languages.length > 0)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .map(({ mtimeMs, ...rest }) => rest);
+
+    return res.json({ projects });
+  } catch (err) {
+    console.error('[Projects List Error]:', err);
+    return res.status(500).json({ error: 'Failed to load saved projects.' });
+  }
+});
+
+/**
+ * GET /api/projects/:jobId: Loads subtitle tracks and stream URL for a saved project
+ */
+app.get('/api/projects/:jobId', (req, res) => {
+  const { jobId } = req.params;
+  if (!VALID_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'Invalid project ID.' });
+  }
+
+  try {
+    const uploadFiles = fs.existsSync(UPLOADS_DIR) ? fs.readdirSync(UPLOADS_DIR) : [];
+    const matchedVideo = uploadFiles.find(f => !f.startsWith('.') && path.parse(f).name === jobId);
+
+    const subtitles = {};
+    for (const lang of TRACK_LANGS) {
+      const vttPath = path.join(SUBTITLES_DIR, `${jobId}_${lang}.vtt`);
+      if (fs.existsSync(vttPath)) {
+        const vttContent = fs.readFileSync(vttPath, 'utf-8');
+        subtitles[lang] = {
+          vttUrl: `/api/subtitles/${jobId}/${lang}/vtt`,
+          srtUrl: `/api/subtitles/${jobId}/${lang}/srt`,
+          segments: parseVttToSegments(vttContent),
+          vttContent
+        };
+      }
+    }
+
+    if (Object.keys(subtitles).length === 0) {
+      return res.status(404).json({ error: 'No subtitles found for this project.' });
+    }
+
+    const segmentsCount = (subtitles.ja?.segments || subtitles.en?.segments || subtitles.hi?.segments || []).length;
+
+    return res.json({
+      success: true,
+      jobId,
+      videoFileName: matchedVideo || null,
+      videoStreamUrl: matchedVideo ? `/api/stream/${jobId}` : null,
+      targetLang: subtitles.en && subtitles.hi ? 'both' : (subtitles.hi ? 'hi' : 'en'),
+      segmentsCount,
+      subtitles
+    });
+  } catch (err) {
+    console.error('[Project Load Error]:', err);
+    return res.status(500).json({ error: 'Failed to load project.' });
+  }
+});
+
+/**
+ * DELETE /api/projects/:jobId: Removes saved media and subtitles for a project
+ */
+app.delete('/api/projects/:jobId', (req, res) => {
+  const { jobId } = req.params;
+  if (!VALID_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'Invalid project ID.' });
+  }
+
+  try {
+    const removeMatching = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const f of fs.readdirSync(dir)) {
+        if (f.startsWith(`${jobId}_`) || path.parse(f).name === jobId) {
+          fs.rmSync(path.join(dir, f), { recursive: true, force: true });
+        }
+      }
+    };
+    removeMatching(UPLOADS_DIR);
+    removeMatching(AUDIO_DIR);
+    removeMatching(SUBTITLES_DIR);
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('[Project Delete Error]:', err);
+    return res.status(500).json({ error: 'Failed to delete project.' });
+  }
+});
+
+// SPA Fallback for client-side routes (serving built Vite app)
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api/')) return next();
+  const distIndex = path.join(__dirname, 'dist', 'index.html');
+  if (fs.existsSync(distIndex)) {
+    return res.sendFile(distIndex);
+  }
+  return res.status(404).send('Frontend build not found. Run `npm run build`.');
 });
 
 // Start Server

@@ -278,7 +278,8 @@ export async function translateAudioChunksDirect(chunks, apiKey, onChunkProgress
 export async function testTranscriptionApiConnection(baseUrl, model, apiKey) {
   const effectiveBaseUrl = (baseUrl && baseUrl.trim()) || 'https://api.groq.com/openai/v1';
   const effectiveModel = (model && model.trim()) || 'whisper-large-v3';
-  const effectiveKey = (apiKey && apiKey.trim()) || process.env.GROQ_API_KEY || '';
+  const isLocal = /localhost|127\.0\.0\.1/i.test(effectiveBaseUrl);
+  const effectiveKey = (apiKey && apiKey.trim()) || (isLocal ? 'local' : (process.env.GROQ_API_KEY || ''));
 
   if (!effectiveKey) {
     throw new Error('API Key is required to test transcription endpoint.');
@@ -358,4 +359,148 @@ export function alignDualChannelSegments(jaSegments, audioTransSegments) {
       acousticAudioTranslation: matchedText
     };
   });
+}
+
+/**
+ * Normalizes Speech-to-Text providers from an array or legacy single-provider arguments.
+ */
+export function normalizeTranscriptionProviders(providersOrKey, options = {}) {
+  if (Array.isArray(providersOrKey)) {
+    return providersOrKey
+      .filter(p => p && p.enabled !== false && ((p.apiKey && p.apiKey.trim()) || (p.baseUrl && /localhost|127\.0\.0\.1/i.test(p.baseUrl))))
+      .map((p, idx) => ({
+        id: p.id || `stt_${idx + 1}`,
+        name: p.name || `Speech Provider #${idx + 1}`,
+        baseUrl: (p.baseUrl && p.baseUrl.trim()) || 'https://api.groq.com/openai/v1',
+        model: (p.model && p.model.trim()) || 'whisper-large-v3',
+        apiKey: (p.apiKey && p.apiKey.trim()) || 'local'
+      }));
+  }
+
+  const key = (typeof providersOrKey === 'string' && providersOrKey.trim())
+    || process.env.TRANSCRIPTION_API_KEY
+    || process.env.GROQ_API_KEY
+    || '';
+  const baseUrl = (options.baseUrl && options.baseUrl.trim()) || process.env.TRANSCRIPTION_BASE_URL || 'https://api.groq.com/openai/v1';
+  if (!key && !/localhost|127\.0\.0\.1/i.test(baseUrl)) {
+    return [];
+  }
+
+  return [{
+    id: 'stt_primary',
+    name: 'Primary Whisper',
+    baseUrl,
+    model: (options.model && options.model.trim()) || process.env.TRANSCRIPTION_MODEL || 'whisper-large-v3',
+    apiKey: key || 'local'
+  }];
+}
+
+/**
+ * Transcribes a single audio file using a multi-provider fallback chain.
+ */
+export async function transcribeAudioWithFallback(audioPath, providersOrKey, options = {}, onProgress = null) {
+  const providers = normalizeTranscriptionProviders(providersOrKey, options);
+  if (providers.length === 0) {
+    throw new Error('No enabled Speech-to-Text providers configured. Enable one or add an API key in Settings.');
+  }
+
+  let lastError = null;
+  for (let i = 0; i < providers.length; i++) {
+    const prov = providers[i];
+    const nextProv = providers[i + 1];
+    try {
+      return await transcribeAudio(audioPath, prov.apiKey, { baseUrl: prov.baseUrl, model: prov.model });
+    } catch (err) {
+      lastError = err;
+      console.warn(`[Transcription Failover] Provider #${i + 1} (${prov.name}) failed: ${err.message}`);
+      if (nextProv && onProgress) {
+        onProgress(`Speech-to-Text provider "${prov.name}" failed (${err.message}). Failing over to "${nextProv.name}"...`);
+      }
+    }
+  }
+  throw lastError || new Error('All Speech-to-Text providers failed.');
+}
+
+/**
+ * Transcribes chunked audio using a multi-provider fallback chain per chunk.
+ */
+export async function transcribeAudioChunksWithFallback(chunks, providersOrKey, onChunkProgress, options = {}, onFailover = null) {
+  const providers = normalizeTranscriptionProviders(providersOrKey, options);
+  if (providers.length === 0) {
+    throw new Error('No enabled Speech-to-Text providers configured. Enable one or add an API key in Settings.');
+  }
+
+  let allSegments = [];
+  let globalSegmentId = 0;
+  let totalDuration = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (onChunkProgress) onChunkProgress(i + 1, chunks.length);
+
+    const chunkResult = await transcribeAudioWithFallback(chunk.path, providers, options, onFailover);
+    const mapped = chunkResult.segments.map(seg => ({
+      id: globalSegmentId++,
+      start: Number((seg.start + chunk.startTime).toFixed(3)),
+      end: Number((seg.end + chunk.startTime).toFixed(3)),
+      text: seg.text
+    }));
+
+    allSegments = allSegments.concat(mapped);
+    totalDuration = Math.max(totalDuration, chunk.startTime + (chunkResult.duration || chunk.duration));
+
+    if (i < chunks.length - 1) {
+      await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+
+  allSegments.sort((a, b) => a.start - b.start);
+  return { segments: allSegments, duration: totalDuration };
+}
+
+/**
+ * Direct acoustic audio translation with fallback across enabled Speech-to-Text providers.
+ */
+export async function translateAudioDirectWithFallback(audioPath, providersOrKey, options = {}) {
+  const providers = normalizeTranscriptionProviders(providersOrKey, options);
+  for (let i = 0; i < providers.length; i++) {
+    const prov = providers[i];
+    const res = await translateAudioDirect(audioPath, prov.apiKey, { baseUrl: prov.baseUrl, model: prov.model });
+    if (res && res.segments && res.segments.length > 0) {
+      return res;
+    }
+  }
+  return { segments: [], fullText: '' };
+}
+
+/**
+ * Chunked direct acoustic translation with fallback across enabled Speech-to-Text providers.
+ */
+export async function translateAudioChunksDirectWithFallback(chunks, providersOrKey, onChunkProgress, options = {}) {
+  const providers = normalizeTranscriptionProviders(providersOrKey, options);
+  if (providers.length === 0) return { segments: [], fullText: '' };
+
+  let allSegments = [];
+  let fullTextParts = [];
+  let globalSegmentId = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (onChunkProgress) onChunkProgress(i + 1, chunks.length);
+    const chunkResult = await translateAudioDirectWithFallback(chunk.path, providers, options);
+    const mapped = chunkResult.segments.map(seg => ({
+      id: globalSegmentId++,
+      start: Number((seg.start + chunk.startTime).toFixed(3)),
+      end: Number((seg.end + chunk.startTime).toFixed(3)),
+      text: seg.text
+    }));
+    allSegments = allSegments.concat(mapped);
+    if (chunkResult.fullText) fullTextParts.push(chunkResult.fullText);
+    if (i < chunks.length - 1) {
+      await new Promise(r => setTimeout(r, 1200));
+    }
+  }
+
+  allSegments.sort((a, b) => a.start - b.start);
+  return { segments: allSegments, fullText: fullTextParts.join(' ') };
 }
