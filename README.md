@@ -17,18 +17,23 @@
 
 ## 📸 Screenshots
 
-### 1️⃣ Step 1: Upload Video & Select Language Options
-![NihonSub Step 1 Upload](docs/assets/nihonsub_preview_step1.png)
+### 1️⃣ Subtitler: Upload Video & Select Language
+![NihonSub Subtitler Upload](docs/assets/nihonsub_preview_step1.png)
 
 <br>
 
-### ⚙️ Real-Time Transcription & Activity Console
-![NihonSub Processing Console](docs/assets/nihonsub_preview_processing.png)
-
-<br>
-
-### 2️⃣ Step 2: Synchronized Cinema Player & Interactive Transcript
+### 2️⃣ Synchronized Cinema Player & Interactive Transcript
 ![NihonSub Cinema Player & Interactive Transcript](docs/assets/nihonsub_preview_player.png)
+
+<br>
+
+### 3️⃣ Saved Projects & Bulk Management
+![NihonSub Saved Projects](docs/assets/nihonsub_preview_projects.png)
+
+<br>
+
+### ⚙️ AI Engine Settings (Speech-to-Text & Translation Failover)
+![NihonSub AI Engine Settings](docs/assets/nihonsub_preview_settings.png)
 
 ---
 
@@ -42,13 +47,16 @@
     - **Devanagari (देवनागरी)**: Standard native Hindi script (e.g. *"नमस्ते, आप कैसे हैं?"*).
     - **Hinglish (Roman Script)**: Casual Roman alphabet conversational texting style (e.g. *"Namaste, aap kaise hain?"*).
   - **Bilingual Tracks**: Dual Japanese + English / Hindi / Hinglish display for language learners.
-- ⚡ **Automatic Rate Limit Fallback**:
-  - If Groq encounters an HTTP 429 rate limit during heavy batch translation, the engine automatically routes translation to **OpenRouter (DeepSeek)** or backs off gracefully.
-- 🔌 **Custom Translation API / Agent Support**: Connect your own OpenAI-compatible `/chat/completions` endpoint (local Ollama, vLLM, custom agents, or proprietary LLMs) directly from the in-app UI.
+- ⚡ **Speech-to-Text & Translation Failover Chains**:
+  - **Speech-to-Text Fallback**: Configure an ordered chain of Whisper-compatible endpoints (Groq Whisper Large-v3, OpenAI Whisper, or local `whisper.cpp`/OpenAI-compatible STT servers). If #1 is offline or rate-limited, NihonSub automatically fails over to #2, then #3.
+  - **Translation Fallback**: If a primary LLM hits an HTTP 429 rate limit or network error during batch translation, the engine automatically routes to the next enabled provider in your chain (e.g., Groq -> OpenRouter DeepSeek -> Custom/Local LLM).
+  - **Enable / Disable API Toggles**: Temporarily toggle individual Speech-to-Text or Translation providers on/off in Settings without deleting their keys or configuration.
+- 🔌 **Custom API & Local Agent Support**: Connect any OpenAI-compatible `/audio/transcriptions` or `/chat/completions` endpoint (local Ollama, vLLM, LM Studio, or `whisper-server`) directly from the in-app Settings modal with one-click connection testing.
+- 📁 **Saved Projects & Bulk Management**: Reopen any previously transcribed video and its subtitle tracks from the **Projects** tab, with instant single-click delete or multi-select bulk deletion.
 - 🎬 **Cinema Player & Interactive Transcript**:
   - Live clickable transcript with keyword search and auto-scroll following video timecodes.
-  - Cinema subtitle overlays with customizable styling (Transparent, Capsule, Classic Yellow Box).
-  - WebVTT and SubRip (`.SRT`) instant exports.
+  - Cinema subtitle overlays with customizable styling (`Transparent (Cinema)`, `Dark Capsule`, `Classic Box`, or `Off (Hidden)`).
+  - One-click **Re-translate** into English, Hindi (Devanagari), or Hinglish, plus WebVTT (`.VTT`) and SubRip (`.SRT`) exports.
   - Fullscreen support with native `::cue` rendering.
 
 ---
@@ -64,16 +72,16 @@
         ├── If Duration > 10m ──► [Silence Detection Chunking]
         │                                 │
         ▼                                 ▼
-[Groq Whisper Large-v3 API] ◄─────────────┘
+[Speech-to-Text Failover Chain (Groq / OpenAI / Local Whisper)] ◄──┘
         │
         ▼
 [Japanese Dialogue & Timestamped Segments]
         │
         ▼ (Batch LLM Translation Pipeline)
-[Groq LLaMA 3.3 / OpenRouter DeepSeek / Custom API]
+[Translation Failover Chain (Groq / OpenRouter / Custom API)]
         │
         ▼
-[WebVTT & SRT Subtitles + Interactive Cinema Player]
+[WebVTT & SRT Subtitles + Interactive Cinema Player & Saved Projects]
 ```
 
 ---
@@ -105,13 +113,14 @@
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/your-username/nihonsub.git
-cd nihonsub
+git clone https://github.com/Abhishantpadam/NihonSub.git
+cd NihonSub
 ```
 
-### 2. Install Dependencies
+### 2. Install Dependencies & Build Frontend
 ```bash
 npm install
+npm run build
 ```
 
 ### 3. Configure Environment Variables
@@ -127,7 +136,7 @@ OPENROUTER_API_KEY=sk-or-v1_optional_openrouter_key
 ```
 
 ### 4. Run the Application
-You can use the startup script:
+You can use the startup script (automatically installs dependencies and builds `dist/` if missing):
 ```bash
 chmod +x run.sh
 ./run.sh
@@ -135,6 +144,10 @@ chmod +x run.sh
 Or start directly with npm:
 ```bash
 npm start
+```
+For frontend development with Vite hot-reload (proxies `/api` to `localhost:3000`):
+```bash
+npm run dev
 ```
 
 Open your browser at **`http://localhost:3000`**.
@@ -157,17 +170,23 @@ Open your browser at **`http://localhost:3000`**.
 
 ```
 ├── audioExtractor.js      # FFmpeg audio conversion, metadata & silence-detection chunker
-├── transcriber.js         # Whisper Large-v3 client & multi-chunk coordinator
-├── translator.js          # Contextual LLM translation pipeline with rate-limit fallback
+├── transcriber.js         # Multi-provider Whisper STT client & failover coordinator
+├── translator.js          # Contextual LLM translation pipeline with failover chain
 ├── subtitleGenerator.js   # WebVTT, SRT, and bilingual track compiler
-├── server.js              # Express API server with NDJSON streaming telemetry
-├── public/                # Frontend Web UI (HTML5, Vanilla JS, CSS3 Cinema Theme)
-│   ├── index.html         # Main app markup & cinema player layout
-│   ├── style.css          # Responsive styling, fullscreen ::cue, animations
-│   └── app.js             # Player controls, SSE telemetry, transcript auto-scroll
+├── server.js              # Express API server with NDJSON streaming telemetry & project APIs
+├── index.html             # Vite HTML entry point
+├── vite.config.js         # Vite + React build config and /api dev proxy
+├── public/assets/         # Static brand logo, favicon, and hero landscape assets
+├── src/                   # React Frontend (Vite + Lucide React)
+│   ├── App.jsx            # Root navigation, settings state & job orchestration
+│   ├── main.jsx           # React entry point
+│   ├── components/        # Navbar, Hero, UploadCard, Dropdowns, SettingsModal, ActivityModal
+│   ├── pages/             # Subtitler, Player, and Projects views
+│   └── styles/            # Design tokens & responsive pastel theme stylesheets
+├── docs/assets/           # README preview screenshots
 ├── storage/               # Ephemeral storage (uploads, audio, subtitles - gitignored)
 ├── run.sh                 # Linux / macOS quick startup script
-└── package.json           # Node.js project manifest & dependencies
+└── package.json           # Node.js & Vite project manifest
 ```
 
 ---
