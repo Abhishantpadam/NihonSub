@@ -9,7 +9,9 @@ import {
   RotateCcw,
   LoaderCircle,
   Globe2,
-  Captions
+  Captions,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import SelectDropdown from '../components/SelectDropdown.jsx';
 
@@ -115,21 +117,53 @@ export default function Player({
       .filter(({ seg }) => !q || seg.text.toLowerCase().includes(q));
   }, [activeSegments, searchQuery]);
 
-  // Sync native WebVTT track mode (show only in native <video> fullscreen)
+  const [isWrapperFullscreen, setIsWrapperFullscreen] = useState(false);
+
+  // Sync native WebVTT track mode: preload in 'hidden' mode, show in native <video> fullscreen
   const syncNativeTrackMode = () => {
     const videoEl = videoRef.current;
-    if (!videoEl || !videoEl.textTracks) return;
-    const isNativeFs = document.fullscreenElement === videoEl;
+    if (!videoEl) return;
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    setIsWrapperFullscreen(Boolean(wrapperRef.current && fsEl === wrapperRef.current));
+    if (!videoEl.textTracks) return;
+    const isNativeFs = fsEl === videoEl || Boolean(videoEl.webkitDisplayingFullscreen);
+    const targetMode = isNativeFs && subStyle !== 'off' ? 'showing' : 'hidden';
     for (let i = 0; i < videoEl.textTracks.length; i += 1) {
-      videoEl.textTracks[i].mode = isNativeFs ? 'showing' : 'disabled';
+      videoEl.textTracks[i].mode = targetMode;
     }
   };
 
   useEffect(() => {
+    const videoEl = videoRef.current;
     syncNativeTrackMode();
     document.addEventListener('fullscreenchange', syncNativeTrackMode);
-    return () => document.removeEventListener('fullscreenchange', syncNativeTrackMode);
-  }, [selectedLang, currentTrack?.vttUrl]);
+    document.addEventListener('webkitfullscreenchange', syncNativeTrackMode);
+    if (videoEl) {
+      videoEl.addEventListener('loadedmetadata', syncNativeTrackMode);
+      videoEl.addEventListener('webkitbeginfullscreen', syncNativeTrackMode);
+      videoEl.addEventListener('webkitendfullscreen', syncNativeTrackMode);
+    }
+    return () => {
+      document.removeEventListener('fullscreenchange', syncNativeTrackMode);
+      document.removeEventListener('webkitfullscreenchange', syncNativeTrackMode);
+      if (videoEl) {
+        videoEl.removeEventListener('loadedmetadata', syncNativeTrackMode);
+        videoEl.removeEventListener('webkitbeginfullscreen', syncNativeTrackMode);
+        videoEl.removeEventListener('webkitendfullscreen', syncNativeTrackMode);
+      }
+    };
+  }, [selectedLang, currentTrack?.vttUrl, subStyle]);
+
+  const toggleWrapperFullscreen = () => {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } else if (wrapperRef.current) {
+      if (wrapperRef.current.requestFullscreen) wrapperRef.current.requestFullscreen();
+      else if (wrapperRef.current.webkitRequestFullscreen) wrapperRef.current.webkitRequestFullscreen();
+    }
+  };
 
   // Update active segment on video timeupdate
   const evaluateCurrentSegment = () => {
@@ -208,11 +242,7 @@ export default function Player({
           break;
         case 'KeyF':
           e.preventDefault();
-          if (document.fullscreenElement) {
-            document.exitFullscreen();
-          } else if (wrapperRef.current) {
-            wrapperRef.current.requestFullscreen();
-          }
+          toggleWrapperFullscreen();
           break;
         case 'KeyC':
           e.preventDefault();
@@ -283,8 +313,9 @@ export default function Player({
               controls
               playsInline
               preload="metadata"
-              className="ns-video-el"
+              className={`ns-video-el cue-${subStyle}`}
               onTimeUpdate={evaluateCurrentSegment}
+              onLoadedMetadata={syncNativeTrackMode}
             >
               {currentTrack?.vttUrl && (
                 <track
@@ -293,6 +324,7 @@ export default function Player({
                   label={selectedLang.toUpperCase()}
                   srcLang={selectedLang.split('_')[0]}
                   src={currentTrack.vttUrl}
+                  default
                 />
               )}
             </video>
@@ -364,6 +396,20 @@ export default function Player({
                   <span>{isRetranslating ? 'Translating...' : 'Re-translate'}</span>
                 </button>
               </div>
+
+              <button
+                type="button"
+                className="ns-btn-outline-sm"
+                onClick={toggleWrapperFullscreen}
+                title="Toggle Fullscreen (F)"
+              >
+                {isWrapperFullscreen ? (
+                  <Minimize2 size={15} strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <Maximize2 size={15} strokeWidth={2} aria-hidden="true" />
+                )}
+                <span>{isWrapperFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
+              </button>
             </div>
           </div>
 

@@ -830,9 +830,22 @@ textarea {
   aspect-ratio: 16 / 9;
 }
 
-.ns-video-wrapper:fullscreen {
+.ns-video-wrapper:fullscreen,
+.ns-video-wrapper:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
   border-radius: 0;
   border: 0;
+}
+
+.ns-video-wrapper:fullscreen .ns-sub-overlay,
+.ns-video-wrapper:-webkit-full-screen .ns-sub-overlay {
+  bottom: 72px;
+}
+
+.ns-video-wrapper:fullscreen .ns-sub-text,
+.ns-video-wrapper:-webkit-full-screen .ns-sub-text {
+  font-size: clamp(1.25rem, 1rem + 1.1vw, 2rem);
 }
 
 .ns-video-el {
@@ -840,6 +853,28 @@ textarea {
   height: 100%;
   display: block;
   object-fit: contain;
+}
+
+.ns-video-el::cue {
+  font-family: 'Inter', sans-serif;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.ns-video-el.cue-transparent::cue {
+  color: #ffffff;
+  background-color: transparent;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95), 0 0 3px rgba(0, 0, 0, 0.95);
+}
+
+.ns-video-el.cue-capsule::cue {
+  color: #ffffff;
+  background-color: rgba(20, 16, 34, 0.82);
+}
+
+.ns-video-el.cue-classic::cue {
+  color: #fff59d;
+  background-color: rgba(0, 0, 0, 0.9);
 }
 
 .ns-sub-overlay {
